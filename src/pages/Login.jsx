@@ -30,148 +30,118 @@ async function fetchPublicIp(timeoutMs = 3000) {
   }
 }
 
+function detectFallbackOs(userAgent = "") {
+  const ua = userAgent.toLowerCase();
+  if (ua.includes("windows nt 10.0")) return { platform: "Windows", version: "10/11" };
+  if (ua.includes("android")) return { platform: "Android", version: null };
+  if (ua.includes("iphone") || ua.includes("ipad")) return { platform: "iOS", version: null };
+  if (ua.includes("mac os x")) return { platform: "macOS", version: null };
+  if (ua.includes("linux")) return { platform: "Linux", version: null };
+  return { platform: "Unknown", version: null };
+}
+
 async function collectDeviceDetails(uid, email) {
   const nav = typeof navigator !== "undefined" ? navigator : null;
   const scr = typeof screen !== "undefined" ? screen : null;
+  const userAgent = nav?.userAgent || null;
+  const fallbackOs = detectFallbackOs(userAgent || "");
 
-  let clientHints = {};
+  let model = null;
+  let osPlatform = fallbackOs.platform;
+  let osVersion = fallbackOs.version;
+  let mobile = /mobile|android|iphone|ipad/i.test(userAgent || "");
+
   if (nav?.userAgentData?.getHighEntropyValues) {
     try {
-      const highEntropy = await nav.userAgentData.getHighEntropyValues([
-        "architecture",
-        "bitness",
-        "brands",
-        "fullVersionList",
-        "mobile",
+      const hints = await nav.userAgentData.getHighEntropyValues([
         "model",
         "platform",
         "platformVersion",
+        "mobile",
       ]);
-      clientHints = {
-        brands: highEntropy.brands || [],
-        fullVersionList: highEntropy.fullVersionList || [],
-        mobile: highEntropy.mobile ?? nav.userAgentData.mobile ?? null,
-        model: highEntropy.model || null,
-        platform: highEntropy.platform || nav.userAgentData.platform || null,
-        platformVersion: highEntropy.platformVersion || null,
-        architecture: highEntropy.architecture || null,
-        bitness: highEntropy.bitness || null,
-      };
+      model = hints.model || null;
+      osPlatform = hints.platform || nav.userAgentData.platform || osPlatform;
+      osVersion = hints.platformVersion || osVersion;
+      mobile = hints.mobile ?? nav.userAgentData.mobile ?? mobile;
     } catch {
-      clientHints = {
-        mobile: nav.userAgentData?.mobile ?? null,
-        platform: nav.userAgentData?.platform || null,
-      };
+      // Ignore Client Hints errors
     }
   }
 
-  const connection =
-    nav?.connection || nav?.mozConnection || nav?.webkitConnection;
-  const ip = await fetchPublicIp();
-
-  const isTouchDevice =
-    (nav?.maxTouchPoints || 0) > 0 ||
-    (typeof window !== "undefined" && "ontouchstart" in window);
-
-  const deviceType = clientHints.mobile
-    ? "Mobile"
-    : /tablet|ipad/i.test(nav?.userAgent || "")
-      ? "Tablet"
-      : "Desktop/Laptop";
+  const ip = (await fetchPublicIp()) || "unavailable";
 
   return {
     loggedInAt: new Date().toISOString(),
     uid,
     email,
     ip,
-    deviceType,
-    deviceName:
-      clientHints.model ||
-      clientHints.platform ||
-      nav?.platform ||
-      "Unknown Device",
-    model: clientHints.model || null,
-    osPlatform: clientHints.platform || nav?.platform || null,
-    osVersion: clientHints.platformVersion || null,
-    architecture: clientHints.architecture || null,
-    bitness: clientHints.bitness || null,
-    userAgent: nav?.userAgent || null,
-    vendor: nav?.vendor || null,
+    osPlatform,
+    osVersion,
+    model,
+    deviceName: model || osPlatform || "Unknown Device",
+    deviceType: mobile ? "Mobile" : "Desktop/Laptop",
+    userAgent,
     language: nav?.language || null,
-    languages: nav?.languages || [],
-    hardwareConcurrency: nav?.hardwareConcurrency ?? null,
-    deviceMemoryGB: nav?.deviceMemory ?? null,
-    maxTouchPoints: nav?.maxTouchPoints ?? 0,
-    isTouchDevice,
     timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || null,
-    screen: scr
-      ? {
-          width: scr.width,
-          height: scr.height,
-          orientation: scr.orientation?.type || null,
-        }
-      : null,
-    viewport:
-      typeof window !== "undefined"
-        ? {
-            innerWidth: window.innerWidth,
-            innerHeight: window.innerHeight,
-            devicePixelRatio: window.devicePixelRatio || 1,
-          }
-        : null,
-    network: connection
-      ? {
-          effectiveType: connection.effectiveType || null,
-          downlinkMbps: connection.downlink ?? null,
-          rttMs: connection.rtt ?? null,
-          saveData: connection.saveData ?? null,
-        }
-      : null,
-    clientHints,
+    screen: scr ? `${scr.width}x${scr.height}` : null,
   };
 }
 
-function saveToSessionStorage(deviceDetails) {
-  sessionStorage.setItem("loginDeviceInfo", JSON.stringify(deviceDetails));
-
-  let history = [];
-  try {
-    history = JSON.parse(sessionStorage.getItem("loginHistory") || "[]");
-    if (!Array.isArray(history)) history = [];
-  } catch {
-    history = [];
-  }
-
-  history.push(deviceDetails);
-  sessionStorage.setItem("loginHistory", JSON.stringify(history));
+function normalizeOs(entry) {
+  const platform = (entry?.osPlatform || entry?.platform || "unknown")
+    .toString()
+    .trim()
+    .toLowerCase();
+  const version = (entry?.osVersion || entry?.platformVersion || "")
+    .toString()
+    .trim()
+    .toLowerCase();
+  return `${platform}|${version}`;
 }
 
-async function syncLoginHistoryToFirestore(approvedMember, deviceDetails) {
+async function saveLoginHistoryToFirestore(approvedMember, deviceDetails) {
   const rollNumber =
     approvedMember?.rollNumber ??
     approvedMember?.rol_number ??
     approvedMember?.roll_no ??
     approvedMember?.id;
 
-  if (!rollNumber || !deviceDetails?.ip) return;
+  if (!rollNumber) {
+    console.warn("loginHistory skipped: rollNumber missing", approvedMember);
+    return;
+  }
 
   const memberRef = doc(db, "members", String(rollNumber));
   const snap = await getDoc(memberRef);
-  if (!snap.exists()) return;
+
+  if (!snap.exists()) {
+    console.warn(`loginHistory skipped: members/${rollNumber} not found`);
+    return;
+  }
 
   const existingHistory = Array.isArray(snap.data()?.loginHistory)
     ? snap.data().loginHistory
     : [];
 
-  const sameIpAlreadySaved = existingHistory.some(
-    (entry) => entry?.ip === deviceDetails.ip
-  );
+  const currentOs = normalizeOs(deviceDetails);
+  const currentIp = (deviceDetails.ip || "unavailable").trim();
 
-  if (sameIpAlreadySaved) return;
+  // Same IP AND same OS ho to skip; IP ya OS me se kuch bhi change ho to save
+  const alreadyExistsSameIpAndOs = existingHistory.some((item) => {
+    const existingIp = (item?.ip || "unavailable").trim();
+    return existingIp === currentIp && normalizeOs(item) === currentOs;
+  });
+
+  if (alreadyExistsSameIpAndOs) {
+    console.log("loginHistory skipped: same IP and same OS");
+    return;
+  }
 
   await updateDoc(memberRef, {
     loginHistory: arrayUnion(deviceDetails),
   });
+
+  console.log("loginHistory saved in Firestore:", deviceDetails);
 }
 
 function Login() {
@@ -188,11 +158,9 @@ function Login() {
   }, []);
 
   useEffect(() => {
-    // 1. Scroll lock implementation
     document.body.style.overflow = "hidden";
     document.documentElement.style.overflow = "hidden";
 
-    // 2. Auto-fill from localStorage logic
     try {
       const storedMember = localStorage.getItem("loggedInMember");
       if (storedMember) {
@@ -242,17 +210,15 @@ function Login() {
         return;
       }
 
-      // Step 4: Collect device details, save in sessionStorage, sync new IP in Firestore
-      const deviceDetails = await collectDeviceDetails(
-        res.user.uid,
-        res.user.email || email
-      );
-      saveToSessionStorage(deviceDetails);
-
+      // Step 4: Save device details to Firestore loginHistory (no sessionStorage)
       try {
-        await syncLoginHistoryToFirestore(approvedMember, deviceDetails);
-      } catch (historyError) {
-        console.log("Firestore loginHistory sync error:", historyError);
+        const deviceDetails = await collectDeviceDetails(
+          res.user.uid,
+          res.user.email || email
+        );
+        await saveLoginHistoryToFirestore(approvedMember, deviceDetails);
+      } catch (historyErr) {
+        console.log("Firestore loginHistory error:", historyErr);
       }
 
       // Step 5: Success Logic
@@ -268,7 +234,6 @@ function Login() {
 
   return (
     <div className="relative min-h-screen w-full flex items-center justify-center p-6 bg-white overflow-hidden">
-      {/* Premium Particles Background */}
       <Particles
         id="tsparticles"
         init={particlesInit}
@@ -293,10 +258,8 @@ function Login() {
 
       <LoadData />
 
-      {/* Premium Design Box */}
       <div className="relative z-10 w-full max-w-sm animate-fadeIn">
         <div className="bg-white rounded-[3rem] p-10 border border-slate-100 shadow-[0_30px_100px_rgba(0,0,0,0.08)] hover:shadow-[0_30px_100px_rgba(0,0,0,0.12)] transition-shadow duration-500">
-          {/* Header */}
           <div className="text-center mb-10">
             <div className="mb-4 inline-block p-1">
               <img
@@ -392,7 +355,6 @@ function Login() {
             </button>
           </form>
 
-          {/* Footer */}
           <div className="mt-8 pt-6 border-t border-slate-50 text-center">
             <p className="text-[12px] font-medium text-slate-400">
               Don't have an account?
